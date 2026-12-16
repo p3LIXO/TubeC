@@ -1,191 +1,127 @@
 name: Build TubeC APK
-
 on:
-  # Automatic build on pushes to main and version tags
   push:
-    branches:
-      - main
-    tags:
-      - "v*"
-  # Manual trigger from GitHub Actions UI
+    branches: [main]
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       build_type:
-        description: "APK build type"
-        required: true
-        default: "release"
+        description: APK variant
         type: choice
-        options:
-          - release
-          - debug
+        options: [debug, release]
+        default: debug
+        required: true
       publish_release:
-        description: "Publish APK to GitHub Releases"
-        required: false
-        default: false
+        description: Publish signed release on GitHub
         type: boolean
-
+        default: false
 permissions:
-  contents: write
-
+  contents: read
 jobs:
   build:
-    name: Build TubeC.apk
     runs-on: ubuntu-latest
-
+    timeout-minutes: 45
     steps:
-      # 1. Check out repository sources
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      # 2. Set up JDK 17 (required by AGP 8.7 and Kotlin 2.0)
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
         with:
-          distribution: "temurin"
-          java-version: "17"
-
-      # 3. Accept licenses and install Android SDK 35 (without deprecated 'tools' package)
-      - name: Setup Android SDK 35
-        run: |
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
-          echo "Using sdkmanager: $SDKMANAGER"
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-
-      # 4. Set up Gradle 8.10.2 with automatic dependency caching
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+          persist-credentials: false
+      - uses: actions/setup-java@v4
         with:
-          gradle-version: "8.10.2"
-
-      # 5. Locate Gradle project root (auto-unpacks TubeC-starter.zip if present) and prepare gradlew
-      - name: Prepare Gradle Wrapper
-        run: |
-          if [ ! -f "settings.gradle.kts" ] && [ -f "TubeC-starter.zip" ]; then
-            echo "Found TubeC-starter.zip in repo root, extracting..."
-            unzip -o TubeC-starter.zip -d .
-          fi
-
-          SETTINGS_FILE=$(find . -maxdepth 3 -name "settings.gradle.kts" | head -n 1)
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "Error: settings.gradle.kts not found in repository!"
-            ls -la
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          echo "Found Gradle project in: $PROJECT_DIR"
-          echo "TUBEC_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-          cd "$PROJECT_DIR"
-          if [ ! -f "./gradlew" ] || [ ! -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
-            echo "Gradle Wrapper missing, generating..."
-            gradle wrapper --gradle-version 8.10.2
-          fi
-          chmod +x ./gradlew
-
-      # 6a. Restore private signing cache fallback (used only when GitHub Secrets are not set)
-      - name: Restore Signing Cache (Fallback)
-        uses: actions/cache@v4
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          path: ~/.tubec-signing
-          key: tubec-signing-keystore-v1
-
-      # 6b. Prepare release signing keystore (Priority 1: GitHub Secrets; Priority 2: private Actions cache)
-      - name: Prepare Signing Keystore
+          gradle-version: '8.10.2'
+      - name: Prepare project and SDK
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          REQUESTED: ${{ inputs.build_type }}
+          PUBLISH: ${{ inputs.publish_release }}
+          HAS_KEY: ${{ secrets.KEYSTORE_BASE64 != '' }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "Using permanent release keystore from protected GitHub Secrets."
-            KEYSTORE_PATH="$RUNNER_TEMP/tubec-release.keystore"
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-            chmod 600 "$KEYSTORE_PATH"
-            echo "TUBEC_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-            echo "TUBEC_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "TUBEC_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
-            echo "TUBEC_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
-          else
-            mkdir -p ~/.tubec-signing
-            chmod 700 ~/.tubec-signing
-            KEYSTORE_PATH="$HOME/.tubec-signing/tubec-release.p12"
-            PASS_FILE="$HOME/.tubec-signing/pass.txt"
-            if [ ! -f "$KEYSTORE_PATH" ] || [ ! -f "$PASS_FILE" ]; then
-              echo "WARNING: GitHub Secrets not set. Generating a keystore in private Actions cache (7-day idle TTL)."
-              echo "For permanent upgrades across >7 days idle, configure KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD in Settings -> Secrets -> Actions."
-              GEN_PASS=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24)
-              printf '%s' "$GEN_PASS" > "$PASS_FILE"
-              chmod 600 "$PASS_FILE"
-              keytool -genkeypair -v \
-                -keystore "$KEYSTORE_PATH" \
-                -storetype PKCS12 \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -alias tubec \
-                -storepass "$GEN_PASS" \
-                -keypass "$GEN_PASS" \
-                -dname "CN=TubeC, OU=Release, O=TubeC, L=Cloud, C=US"
-              chmod 600 "$KEYSTORE_PATH"
-            else
-              echo "Restored persistent release keystore from private Actions cache."
-            fi
-            CACHED_PASS=$(cat "$PASS_FILE")
-            echo "::add-mask::$CACHED_PASS"
-            echo "TUBEC_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-            echo "TUBEC_KEYSTORE_PASSWORD=$CACHED_PASS" >> "$GITHUB_ENV"
-            echo "TUBEC_KEY_ALIAS=tubec" >> "$GITHUB_ENV"
-            echo "TUBEC_KEY_PASSWORD=$CACHED_PASS" >> "$GITHUB_ENV"
+          set -euo pipefail
+          variant=${REQUESTED:-debug}
+          if [[ "$GITHUB_REF" == refs/tags/v* || ( -z "$REQUESTED" && "$HAS_KEY" == true ) ]]; then variant=release; fi
+          if [[ "$variant" != release && "$PUBLISH" == true ]]; then echo 'Select release to publish'; exit 1; fi
+          if [[ "$variant" == release && "$HAS_KEY" != true ]]; then echo 'Configure signing secrets before release'; exit 1; fi
+          echo "VARIANT=$variant" >> "$GITHUB_ENV"
+          if [[ ! -f settings.gradle.kts && -f TubeC-starter.zip ]]; then
+            mkdir -p unpacked
+            unzip -q TubeC-starter.zip -d unpacked
           fi
-
-      # 7. Run JVM unit tests across modules
-      - name: Run Unit Tests
+          root=.
+          if [[ ! -f settings.gradle.kts ]]; then
+            mapfile -t roots < <(find . -maxdepth 4 -name settings.gradle.kts -type f)
+            [[ ${#roots[@]} == 1 ]] || { echo 'Expected one Gradle project'; exit 1; }
+            root=$(dirname "${roots[0]}")
+          fi
+          cd "$root"
+          for module in app core/{designsystem,model,network,player,settings} mods/api; do test -s "$module/build.gradle.kts"; done
+          echo "PROJECT=$PWD" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+          gradle --version
+      - name: Unit tests and APK
         run: |
-          cd "$TUBEC_PROJECT_DIR"
-          ./gradlew testDebugUnitTest --stacktrace
-
-      # 8. Build and verify APK signature and version metadata
-      - name: Build & Verify APK
-        run: |
-          cd "$TUBEC_PROJECT_DIR"
-          BUILD_TYPE="${{ github.event.inputs.build_type || 'release' }}"
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            ./gradlew :app:assembleDebug --stacktrace
-            APK_SOURCE=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
-          else
-            ./gradlew :app:assembleRelease --stacktrace
-            APK_SOURCE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          fi
-
-          if [ -z "$APK_SOURCE" ]; then
-            echo "Error: compiled APK not found!"
-            exit 1
-          fi
-
+          set -euo pipefail
+          cd "$PROJECT"
+          gradle --stacktrace --no-configuration-cache testDebugUnitTest ":app:assemble${VARIANT^}"
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp "$APK_SOURCE" "$GITHUB_WORKSPACE/dist/TubeC.apk"
-
-          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
-          "$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$GITHUB_WORKSPACE/dist/TubeC.apk"
-          "$BUILD_TOOLS_DIR/aapt2" dump badging "$GITHUB_WORKSPACE/dist/TubeC.apk" | grep "^package:"
-
-      # 9. Upload TubeC.apk to Actions Artifacts
-      - name: Upload TubeC.apk to Artifacts
-        uses: actions/upload-artifact@v4
+          if [[ "$VARIANT" == debug ]]; then
+            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/dist/TubeC.apk"
+          else
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          fi
+      - name: Sign release only
+        if: env.VARIANT == 'release'
+        env:
+          STORE: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${STORE:?missing keystore}" "${STORE_PASS:?missing store password}" "${ALIAS:?missing alias}" "${KEY_PASS:?missing key password}"
+          umask 077
+          ks=$(mktemp "$RUNNER_TEMP/keystore.XXXXXX")
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$STORE" | base64 -d > "$ks"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$ks" --ks-key-alias "$ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out dist/TubeC.apk "$RUNNER_TEMP/aligned.apk"
+      - name: Verify signature, package and version
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose --print-certs dist/TubeC.apk
+          pkg=com.tubec.app
+          if [[ "$VARIANT" == debug ]]; then pkg+=.debug; fi
+          "$tools/aapt2" dump badging dist/TubeC.apk > "$RUNNER_TEMP/badging"
+          grep -F "package: name='$pkg'" "$RUNNER_TEMP/badging" | grep -F "versionName='0.4.1-alpha"
+          (cd dist && sha256sum TubeC.apk > TubeC.apk.sha256)
+      - uses: actions/upload-artifact@v4
         with:
-          name: TubeC-APK-${{ github.run_number }}
-          path: dist/TubeC.apk
-          retention-days: 30
-
-      # 10. Publish GitHub Release on tags or manual opt-in
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
-        uses: softprops/action-gh-release@v2
+          name: TubeC-${{ env.VARIANT }}-${{ github.run_number }}
+          path: |
+            dist/TubeC.apk
+            dist/TubeC.apk.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tests-${{ github.run_number }}
+          path: '**/build/reports/tests/**'
+          if-no-files-found: ignore
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: TubeC-release-${{ github.run_number }}
+          path: dist
+      - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }}
-          name: "TubeC ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Build #{0}', github.run_number) }}"
-          files: dist/TubeC.apk
-          generate_release_notes: true
+          target_commitish: ${{ github.sha }}
+          files: dist/*
+          fail_on_unmatched_files: true

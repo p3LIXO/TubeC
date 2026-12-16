@@ -84,9 +84,8 @@ jobs:
           fi
           chmod +x ./gradlew
 
-      # 6a. Restore private signing cache fallback when GitHub Secrets are not yet configured
+      # 6a. Restore private signing cache fallback (used only when GitHub Secrets are not set)
       - name: Restore Signing Cache (Fallback)
-        if: ${{ secrets.KEYSTORE_BASE64 == '' }}
         uses: actions/cache@v4
         with:
           path: ~/.tubec-signing

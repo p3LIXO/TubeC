@@ -44,9 +44,13 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      # 3. Настройка Android SDK на Linux-раннере
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      # 3. Принятие лицензий и установка Android SDK 35 (без устаревшего пакета 'tools')
+      - name: Setup Android SDK 35
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
+          echo "Используем sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       # 4. Установка Gradle 8.10.2 и кэширование зависимостей
       - name: Setup Gradle

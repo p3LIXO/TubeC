@@ -85,7 +85,7 @@ jobs:
           fi
           chmod +x ./gradlew
 
-      # 6. Подготовка keystore для подписи APK (из Secrets или временный тестовый ключ)
+      # 6. Подготовка keystore для подписи APK (GitHub Secrets -> постоянный app/tubec-signing.p12 -> временный ключ)
       - name: Prepare Signing Keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -97,12 +97,15 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "Используется постоянный keystore из GitHub Secrets."
             echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "TUBEC_USING_SECRET_KEYSTORE=true" >> "$GITHUB_ENV"
             echo "TUBEC_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
             echo "TUBEC_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
             echo "TUBEC_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
             echo "TUBEC_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          elif [ -f "$TUBEC_PROJECT_DIR/app/tubec-signing.p12" ]; then
+            echo "Используется постоянный встроенный keystore app/tubec-signing.p12 (обновление поверх без переустановки)."
           else
-            echo "Секреты подписи не заданы. Генерируем тестовый keystore для установки на телефон..."
+            echo "Секреты подписи не заданы. Генерируем тестовый keystore..."
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_PATH" \
               -storetype JKS \

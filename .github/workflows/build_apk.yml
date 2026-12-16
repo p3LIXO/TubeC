@@ -1,17 +1,17 @@
 name: Build TubeC APK
 
 on:
-  # Автоматическая сборка при каждом push в ветку main и при создании тегов v*
+  # Automatic build on pushes to main and version tags
   push:
     branches:
       - main
     tags:
       - "v*"
-  # Ручной запуск сборки прямо из вкладки Actions на GitHub
+  # Manual trigger from GitHub Actions UI
   workflow_dispatch:
     inputs:
       build_type:
-        description: "Тип сборки APK"
+        description: "APK build type"
         required: true
         default: "release"
         type: choice
@@ -19,7 +19,7 @@ on:
           - release
           - debug
       publish_release:
-        description: "Опубликовать APK в разделе Releases"
+        description: "Publish APK to GitHub Releases"
         required: false
         default: false
         type: boolean
@@ -29,63 +29,70 @@ permissions:
 
 jobs:
   build:
-    name: Сборка TubeC.apk
+    name: Build TubeC.apk
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Клонирование исходного кода репозитория
+      # 1. Check out repository sources
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Установка JDK 17 (стандарт для AGP 8.7 и Kotlin 2.0)
+      # 2. Set up JDK 17 (required by AGP 8.7 and Kotlin 2.0)
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: "temurin"
           java-version: "17"
 
-      # 3. Принятие лицензий и установка Android SDK 35 (без устаревшего пакета 'tools')
+      # 3. Accept licenses and install Android SDK 35 (without deprecated 'tools' package)
       - name: Setup Android SDK 35
         run: |
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
-          echo "Используем sdkmanager: $SDKMANAGER"
+          echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-      # 4. Установка Gradle 8.10.2 и кэширование зависимостей
+      # 4. Set up Gradle 8.10.2 with automatic dependency caching
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
 
-      # 5. Поиск корня Gradle-проекта (поддержка распаковки zip и вложенных папок) + подготовка gradlew
+      # 5. Locate Gradle project root (auto-unpacks TubeC-starter.zip if present) and prepare gradlew
       - name: Prepare Gradle Wrapper
         run: |
           if [ ! -f "settings.gradle.kts" ] && [ -f "TubeC-starter.zip" ]; then
-            echo "Найден TubeC-starter.zip в корне репозитория, распаковываем..."
+            echo "Found TubeC-starter.zip in repo root, extracting..."
             unzip -o TubeC-starter.zip -d .
           fi
 
           SETTINGS_FILE=$(find . -maxdepth 3 -name "settings.gradle.kts" | head -n 1)
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "Ошибка: файл settings.gradle.kts не найден в репозитории!"
-            echo "Содержимое корня репозитория:"
+            echo "Error: settings.gradle.kts not found in repository!"
             ls -la
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          echo "Найден Gradle-проект в папке: $PROJECT_DIR"
+          echo "Found Gradle project in: $PROJECT_DIR"
           echo "TUBEC_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
           cd "$PROJECT_DIR"
           if [ ! -f "./gradlew" ] || [ ! -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
-            echo "Gradle Wrapper не найден, генерируем автоматически..."
+            echo "Gradle Wrapper missing, generating..."
             gradle wrapper --gradle-version 8.10.2
           fi
           chmod +x ./gradlew
 
-      # 6. Подготовка keystore для подписи APK (GitHub Secrets -> постоянный app/tubec-signing.p12 -> временный ключ)
+      # 6a. Restore private signing cache fallback when GitHub Secrets are not yet configured
+      - name: Restore Signing Cache (Fallback)
+        if: ${{ secrets.KEYSTORE_BASE64 == '' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.tubec-signing
+          key: tubec-signing-keystore-v1
+
+      # 6b. Prepare release signing keystore (Priority 1: GitHub Secrets; Priority 2: private Actions cache)
       - name: Prepare Signing Keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -93,37 +100,56 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          KEYSTORE_PATH="$RUNNER_TEMP/tubec-signing.jks"
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "Используется постоянный keystore из GitHub Secrets."
+            echo "Using permanent release keystore from protected GitHub Secrets."
+            KEYSTORE_PATH="$RUNNER_TEMP/tubec-release.keystore"
             echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-            echo "TUBEC_USING_SECRET_KEYSTORE=true" >> "$GITHUB_ENV"
+            chmod 600 "$KEYSTORE_PATH"
             echo "TUBEC_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
             echo "TUBEC_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
             echo "TUBEC_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
             echo "TUBEC_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
-          elif [ -f "$TUBEC_PROJECT_DIR/app/tubec-signing.p12" ]; then
-            echo "Используется постоянный встроенный keystore app/tubec-signing.p12 (обновление поверх без переустановки)."
           else
-            echo "Секреты подписи не заданы. Генерируем тестовый keystore..."
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE_PATH" \
-              -storetype JKS \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -alias tubec \
-              -storepass tubec_pass \
-              -keypass tubec_pass \
-              -dname "CN=TubeC, OU=Dev, O=TubeC, L=Cloud, S=CI, C=US"
+            mkdir -p ~/.tubec-signing
+            chmod 700 ~/.tubec-signing
+            KEYSTORE_PATH="$HOME/.tubec-signing/tubec-release.p12"
+            PASS_FILE="$HOME/.tubec-signing/pass.txt"
+            if [ ! -f "$KEYSTORE_PATH" ] || [ ! -f "$PASS_FILE" ]; then
+              echo "WARNING: GitHub Secrets not set. Generating a keystore in private Actions cache (7-day idle TTL)."
+              echo "For permanent upgrades across >7 days idle, configure KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD in Settings -> Secrets -> Actions."
+              GEN_PASS=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24)
+              printf '%s' "$GEN_PASS" > "$PASS_FILE"
+              chmod 600 "$PASS_FILE"
+              keytool -genkeypair -v \
+                -keystore "$KEYSTORE_PATH" \
+                -storetype PKCS12 \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -alias tubec \
+                -storepass "$GEN_PASS" \
+                -keypass "$GEN_PASS" \
+                -dname "CN=TubeC, OU=Release, O=TubeC, L=Cloud, C=US"
+              chmod 600 "$KEYSTORE_PATH"
+            else
+              echo "Restored persistent release keystore from private Actions cache."
+            fi
+            CACHED_PASS=$(cat "$PASS_FILE")
+            echo "::add-mask::$CACHED_PASS"
             echo "TUBEC_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-            echo "TUBEC_KEYSTORE_PASSWORD=tubec_pass" >> "$GITHUB_ENV"
+            echo "TUBEC_KEYSTORE_PASSWORD=$CACHED_PASS" >> "$GITHUB_ENV"
             echo "TUBEC_KEY_ALIAS=tubec" >> "$GITHUB_ENV"
-            echo "TUBEC_KEY_PASSWORD=tubec_pass" >> "$GITHUB_ENV"
+            echo "TUBEC_KEY_PASSWORD=$CACHED_PASS" >> "$GITHUB_ENV"
           fi
 
-      # 7. Компиляция APK
-      - name: Build APK
+      # 7. Run JVM unit tests across modules
+      - name: Run Unit Tests
+        run: |
+          cd "$TUBEC_PROJECT_DIR"
+          ./gradlew testDebugUnitTest --stacktrace
+
+      # 8. Build and verify APK signature and version metadata
+      - name: Build & Verify APK
         run: |
           cd "$TUBEC_PROJECT_DIR"
           BUILD_TYPE="${{ github.event.inputs.build_type || 'release' }}"
@@ -136,15 +162,18 @@ jobs:
           fi
 
           if [ -z "$APK_SOURCE" ]; then
-            echo "Ошибка: собранный APK не найден!"
+            echo "Error: compiled APK not found!"
             exit 1
           fi
 
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp "$APK_SOURCE" "$GITHUB_WORKSPACE/dist/TubeC.apk"
-          echo "Готовый файл: dist/TubeC.apk (исходник: $APK_SOURCE)"
 
-      # 8. Загрузка TubeC.apk в Artifacts
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          "$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$GITHUB_WORKSPACE/dist/TubeC.apk"
+          "$BUILD_TOOLS_DIR/aapt2" dump badging "$GITHUB_WORKSPACE/dist/TubeC.apk" | grep "^package:"
+
+      # 9. Upload TubeC.apk to Actions Artifacts
       - name: Upload TubeC.apk to Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -152,7 +181,7 @@ jobs:
           path: dist/TubeC.apk
           retention-days: 30
 
-      # 9. Публикация в GitHub Releases при пуше тега v* или по галочке
+      # 10. Publish GitHub Release on tags or manual opt-in
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2

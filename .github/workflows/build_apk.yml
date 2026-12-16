@@ -1,0 +1,137 @@
+name: Build TubeC APK
+
+on:
+  # Автоматическая сборка при каждом push в ветку main и при создании тегов v*
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  # Ручной запуск сборки прямо из вкладки Actions на GitHub
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Тип сборки APK"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+      publish_release:
+        description: "Опубликовать APK в разделе Releases"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Сборка TubeC.apk
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Клонирование исходного кода репозитория
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Установка JDK 17 (стандарт для AGP 8.7 и Kotlin 2.0)
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      # 3. Настройка Android SDK на Linux-раннере
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      # 4. Установка Gradle 8.10.2 и кэширование зависимостей
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      # 5. Подготовка Gradle Wrapper (работает даже без gradlew в репозитории)
+      - name: Prepare Gradle Wrapper
+        run: |
+          if [ ! -f "./gradlew" ] || [ ! -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Gradle Wrapper не найден, генерируем автоматически..."
+            gradle wrapper --gradle-version 8.10.2
+          fi
+          chmod +x ./gradlew
+
+      # 6. Подготовка keystore для подписи APK (из Secrets или временный тестовый ключ)
+      - name: Prepare Signing Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="$RUNNER_TEMP/tubec-signing.jks"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Используется постоянный keystore из GitHub Secrets."
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "TUBEC_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "TUBEC_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "TUBEC_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "TUBEC_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "Секреты подписи не заданы. Генерируем тестовый keystore для установки на телефон..."
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype JKS \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias tubec \
+              -storepass tubec_pass \
+              -keypass tubec_pass \
+              -dname "CN=TubeC, OU=Dev, O=TubeC, L=Cloud, S=CI, C=US"
+            echo "TUBEC_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "TUBEC_KEYSTORE_PASSWORD=tubec_pass" >> "$GITHUB_ENV"
+            echo "TUBEC_KEY_ALIAS=tubec" >> "$GITHUB_ENV"
+            echo "TUBEC_KEY_PASSWORD=tubec_pass" >> "$GITHUB_ENV"
+          fi
+
+      # 7. Компиляция APK
+      - name: Build APK
+        run: |
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'release' }}"
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            ./gradlew :app:assembleDebug --stacktrace
+            APK_SOURCE=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          else
+            ./gradlew :app:assembleRelease --stacktrace
+            APK_SOURCE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          fi
+
+          if [ -z "$APK_SOURCE" ]; then
+            echo "Ошибка: собранный APK не найден!"
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "$APK_SOURCE" dist/TubeC.apk
+          echo "Готовый файл: dist/TubeC.apk (исходник: $APK_SOURCE)"
+
+      # 8. Загрузка TubeC.apk в Artifacts
+      - name: Upload TubeC.apk to Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TubeC-APK-${{ github.run_number }}
+          path: dist/TubeC.apk
+          retention-days: 30
+
+      # 9. Публикация в GitHub Releases при пуше тега v* или по галочке
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: "TubeC ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Build #{0}', github.run_number) }}"
+          files: dist/TubeC.apk
+          generate_release_notes: true

@@ -90,10 +90,26 @@ jobs:
           set -euo pipefail
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify --verbose --print-certs dist/TubeC.apk
+          analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          meta="$PROJECT/app/build/outputs/apk/$VARIANT/output-metadata.json"
+          [[ -x "$analyzer" ]] || { echo "::error::apkanalyzer not found: $analyzer"; exit 1; }
+          [[ -s "$meta" ]] || { echo "::error::Gradle metadata missing: $meta"; exit 1; }
           pkg=com.tubec.app
           if [[ "$VARIANT" == debug ]]; then pkg+=.debug; fi
-          "$tools/aapt2" dump badging dist/TubeC.apk > "$RUNNER_TEMP/badging"
-          grep -F "package: name='$pkg'" "$RUNNER_TEMP/badging" | grep -F "versionName='0.4.1-alpha"
+          expected_name=$(jq -er '.elements[0].versionName | select(type == "string" and length > 0)' "$meta")
+          expected_code=$(jq -er '.elements[0].versionCode | select(type == "number" and . > 0)' "$meta")
+          echo "Expected: $pkg / $expected_name / $expected_code"
+          echo 'Reading application ID from APK'
+          actual_pkg=$("$analyzer" manifest application-id dist/TubeC.apk)
+          echo "APK application ID: $actual_pkg"
+          actual_name=$("$analyzer" manifest version-name dist/TubeC.apk)
+          echo "APK version name: $actual_name"
+          actual_code=$("$analyzer" manifest version-code dist/TubeC.apk)
+          echo "APK version code: $actual_code"
+          if [[ "$actual_pkg" != "$pkg" || "$actual_name" != "$expected_name" || "$actual_code" != "$expected_code" ]]; then
+            echo '::error::APK package or version mismatch. Compare Expected and APK values above.'
+            exit 1
+          fi
           (cd dist && sha256sum TubeC.apk > TubeC.apk.sha256)
       - uses: actions/upload-artifact@v4
         with:

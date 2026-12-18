@@ -31,7 +31,7 @@ jobs:
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          gradle-version: '9.4.1'
       - name: Prepare project and SDK
         env:
           REQUESTED: ${{ inputs.build_type }}
@@ -57,7 +57,7 @@ jobs:
           cd "$root"
           for module in app core/{designsystem,model,network,player,settings} mods/api; do test -s "$module/build.gradle.kts"; done
           echo "PROJECT=$PWD" >> "$GITHUB_ENV"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'platform-tools'
           gradle --version
       - name: Unit tests and APK
         run: |
@@ -68,7 +68,7 @@ jobs:
           if [[ "$VARIANT" == debug ]]; then
             cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/dist/TubeC.apk"
           else
-            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -f -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
           fi
       - name: Sign release only
         if: env.VARIANT == 'release'
@@ -84,11 +84,11 @@ jobs:
           ks=$(mktemp "$RUNNER_TEMP/keystore.XXXXXX")
           trap 'rm -f "$ks"' EXIT
           printf '%s' "$STORE" | base64 -d > "$ks"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$ks" --ks-key-alias "$ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out dist/TubeC.apk "$RUNNER_TEMP/aligned.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$ks" --ks-key-alias "$ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out dist/TubeC.apk "$RUNNER_TEMP/aligned.apk"
       - name: Verify signature, package and version
         run: |
           set -euo pipefail
-          tools="$ANDROID_HOME/build-tools/35.0.0"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/apksigner" verify --verbose --print-certs dist/TubeC.apk
           analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
           meta="$PROJECT/app/build/outputs/apk/$VARIANT/output-metadata.json"
@@ -141,3 +141,4 @@ jobs:
           target_commitish: ${{ github.sha }}
           files: dist/*
           fail_on_unmatched_files: true
+
